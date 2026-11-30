@@ -85,6 +85,20 @@ export {
 } from "./next/observable/Observable";
 
 // ============================================================================
+// REACTIVE BRIDGE (@fest-lib/object compatibility)
+// ============================================================================
+
+export {
+    makeReactive,
+    affectedBy,
+    reactive,
+    createReactiveSubject,
+    REACTIVE_HOOK,
+    type ReactiveCallback,
+    type ReactiveOptions
+} from "./next/observable/Reactive";
+
+// ============================================================================
 // UNIFIED CHANNEL (Primary API)
 // ============================================================================
 

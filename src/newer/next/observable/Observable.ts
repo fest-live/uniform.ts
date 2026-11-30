@@ -13,6 +13,7 @@ import {
     type SendFn
 } from "../../core/TransportCore";
 import { handleRequest } from "../../core/RequestHandler";
+import { makeReactive, type ReactiveCallback, type ReactiveOptions } from "./Reactive";
 import type {
     Observer,
     Subscription,
@@ -48,7 +49,11 @@ class BaseSubscription implements Subscription {
  * Core Observable with producer function
  */
 export class Observable<T = any> implements Subscribable<T> {
-    constructor(private _producer: Producer<T>) {}
+    constructor(private _producer: Producer<T>) {
+        // COMPAT: expose the object.ts reactive hook so `affected()` from
+        // `@fest-lib/object` can subscribe to a uniform observable.
+        makeReactive(this, "uniform");
+    }
 
     subscribe(observerOrNext?: Observer<T> | ((v: T) => void), opts?: { signal?: AbortSignal }): Subscription {
         const observer: Observer<T> = typeof observerOrNext === "function"
@@ -99,6 +104,8 @@ export class ChannelSubject<T = any> implements Subscribable<T> {
     constructor(options: SubjectOptions = {}) {
         this._maxBuffer = options.bufferSize ?? 0;
         this._replay = options.replayOnSubscribe ?? false;
+        // COMPAT: object.ts `affected()` probes `Symbol.for("@subscribe")`.
+        makeReactive(this, "uniform-subject");
     }
 
     next(value: T): void {
@@ -150,6 +157,8 @@ export class ChannelObservable implements Subscribable<ChannelMessage> {
 
     constructor(private _transport: TransportTarget, private _channelName: string) {
         this._send = createTransportSender(_transport);
+        // COMPAT: object.ts `affected()` probes `Symbol.for("@subscribe")`.
+        makeReactive(this, this._channelName);
     }
 
     next(msg: ChannelMessage, transfer?: Transferable[]): void { this._send(msg, transfer); }

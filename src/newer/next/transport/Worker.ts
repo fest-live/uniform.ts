@@ -259,7 +259,11 @@ export class WorkerContext {
     // ========================================================================
 
     private _setupMessageListener(): void {
-        addEventListener("message", ((event: MessageEvent) => {
+        // COMPAT: the bare global `addEventListener` is absent in Node / SSR
+        // (Astro server render, tests) — only a worker-ish global scope has it.
+        const target: any = typeof globalThis !== "undefined" ? globalThis : null;
+        if (typeof target?.addEventListener !== "function") return;
+        target.addEventListener("message", ((event: MessageEvent) => {
             this._handleIncomingMessage(event);
         }) as EventListener);
     }
@@ -551,8 +555,41 @@ export type { ContextType, IncomingInvocation };
 // AUTO-INITIALIZE (Compatible with legacy usage)
 // ============================================================================
 
-// Initialize the worker context
-const ctx = getWorkerContext({ name: "worker" });
+/*
+ * WHY: the worker context used to be created at module scope. That made
+ * importing `@fest-lib/uniform` fatal outside a worker: the constructor
+ * registered a global `message` listener on a global that has none
+ * (Node / Astro SSR / Deno / tests).
+ *
+ * INVARIANT: importing the module must have no side effects on the host.
+ * The context is created lazily on first use; `workerContext` keeps the
+ * legacy eager handle for code that reads it synchronously.
+ */
+let workerContextInstance: WorkerContext | null = null;
 
-// Export for direct access
-export { ctx as workerContext };
+const resolveWorkerContext = (): WorkerContext => {
+    if (!workerContextInstance) {
+        workerContextInstance = getWorkerContext({ name: "worker" });
+    }
+    return workerContextInstance;
+};
+
+// Export for direct access — a lazy proxy keeps `workerContext.subscribe(...)`
+// working without constructing anything at import time.
+export const workerContext: WorkerContext = new Proxy({} as WorkerContext, {
+    get(_target, prop) {
+        const instance = resolveWorkerContext() as any;
+        const value = instance?.[prop];
+        return typeof value === "function" ? value.bind(instance) : value;
+    },
+    has(_target, prop) {
+        return prop in (resolveWorkerContext() as any);
+    },
+    ownKeys() {
+        return Reflect.ownKeys(resolveWorkerContext() as any);
+    },
+    getOwnPropertyDescriptor(_target, prop) {
+        const descriptor = Reflect.getOwnPropertyDescriptor(resolveWorkerContext() as any, prop);
+        return descriptor ? { ...descriptor, configurable: true } : undefined;
+    },
+});
