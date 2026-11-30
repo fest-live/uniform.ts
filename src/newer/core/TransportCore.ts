@@ -421,8 +421,11 @@ export function createTransportListener(
             const clientId = transport === "service-worker-host" ? (e.source as any)?.id : undefined;
             onMessage(clientId ? { ...e.data, _clientId: clientId } : e.data);
         };
-        self.addEventListener("message", handler as any);
-        return () => self.removeEventListener("message", handler as any);
+        // COMPAT: `self` is absent in Node (SSR / tests) — read it safely.
+        const selfGlobal = (globalThis as any).self;
+        if (typeof selfGlobal?.addEventListener !== "function") return () => {};
+        selfGlobal.addEventListener("message", handler as any);
+        return () => selfGlobal.removeEventListener?.("message", handler as any);
     }
 
     return () => {};

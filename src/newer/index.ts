@@ -93,9 +93,17 @@ export {
     affectedBy,
     reactive,
     createReactiveSubject,
+    onRemoteChange,
+    notifyRemoteChange,
+    applyRemoteChange,
+    bindRemoteChanges,
     REACTIVE_HOOK,
+    REGISTRY_HOOK,
+    REMOTE_TRIGGER,
     type ReactiveCallback,
-    type ReactiveOptions
+    type ReactiveOptions,
+    type RemoteChange,
+    type RemoteChangeTransport,
 } from "./next/observable/Reactive";
 
 // ============================================================================

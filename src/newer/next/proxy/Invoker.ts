@@ -81,9 +81,11 @@ export function detectContextType(): ContextType {
     const serviceWorkerScope = (globalThis as any).ServiceWorkerGlobalScope;
     const sharedWorkerScope = (globalThis as any).SharedWorkerGlobalScope;
     const dedicatedWorkerScope = (globalThis as any).DedicatedWorkerGlobalScope;
-    if (serviceWorkerScope && self instanceof serviceWorkerScope) return "service-worker";
-    if (sharedWorkerScope && self instanceof sharedWorkerScope) return "shared-worker";
-    if (dedicatedWorkerScope && self instanceof dedicatedWorkerScope) return "worker";
+    // COMPAT: `self` is absent in Node — reading it unguarded throws ReferenceError.
+    const selfGlobal = (globalThis as any).self;
+    if (serviceWorkerScope && selfGlobal instanceof serviceWorkerScope) return "service-worker";
+    if (sharedWorkerScope && selfGlobal instanceof sharedWorkerScope) return "shared-worker";
+    if (dedicatedWorkerScope && selfGlobal instanceof dedicatedWorkerScope) return "worker";
 
     if (typeof chrome !== "undefined" && chrome.runtime?.id) {
         if (typeof chrome.runtime.getBackgroundPage === "function" || (chrome.runtime.getManifest?.()?.background as any)?.service_worker) return "chrome-background";
@@ -103,7 +105,12 @@ export function detectTransportType(source: Worker | MessagePort | BroadcastChan
     if (typeof RTCDataChannel !== "undefined" && source instanceof RTCDataChannel) return "rtc-data";
     const detected = detectCoreTransportType(source as any);
     if (detected && detected !== "internal") return detected as TransportType;
-    if (source === self || source === globalThis || source === "self") return "self";
+    /*
+     * COMPAT: `self` is a Worker/window global. Referencing it directly throws
+     * a ReferenceError in Node (SSR, tests) — the global must be read safely.
+     */
+    const selfGlobal = (globalThis as any).self;
+    if (source === selfGlobal || source === globalThis || source === "self") return "self";
     return "internal";
 }
 
@@ -286,9 +293,12 @@ export function autoInvoker(channel: string, config?: Partial<InvokerConfig>): B
     switch (contextType) {
         case "worker":
         case "service-worker":
-        case "shared-worker":
-            invoker.connect(self);
+        case "shared-worker": {
+            // COMPAT: `self` is absent in Node (SSR / tests) — read it safely.
+            const selfGlobal = (globalThis as any).self;
+            if (typeof selfGlobal !== "undefined") invoker.connect(selfGlobal);
             break;
+        }
         case "chrome-content":
         case "chrome-background":
         case "chrome-popup":

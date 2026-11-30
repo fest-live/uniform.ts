@@ -501,7 +501,9 @@ let WORKER_INVOKER: BidirectionalInvoker | null = null;
 export function getWorkerResponder(channel?: string): Responder {
     if (!WORKER_RESPONDER) {
         WORKER_RESPONDER = createResponder(channel ?? "worker");
-        WORKER_RESPONDER.listen(self);
+        // COMPAT: `self` is absent in Node (SSR / tests) — read it safely.
+        const selfGlobal = (globalThis as any).self;
+        if (typeof selfGlobal !== "undefined") WORKER_RESPONDER.listen(selfGlobal);
     }
     return WORKER_RESPONDER;
 }
@@ -512,7 +514,8 @@ export function getWorkerResponder(channel?: string): Responder {
 export function getWorkerInvoker(channel?: string): BidirectionalInvoker {
     if (!WORKER_INVOKER) {
         WORKER_INVOKER = createInvoker(channel ?? "worker");
-        WORKER_INVOKER.connect(self);
+        const selfGlobal = (globalThis as any).self;
+        if (typeof selfGlobal !== "undefined") WORKER_INVOKER.connect(selfGlobal);
     }
     return WORKER_INVOKER;
 }

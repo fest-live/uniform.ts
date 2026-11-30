@@ -162,10 +162,18 @@ export class RemoteProxyHandler implements ProxyHandler<Function> {
     set(target: Function, prop: PropertyKey, value: any, receiver: any): boolean {
         if (typeof prop === "symbol") return true;
 
+        /*
+         * INVARIANT: the SET wire format is `path` = path to the PARENT and
+         * `args` = [prop, value] — the same convention the request handlers
+         * (`executeAction` / `createObjectHandler`) read. The proxy used to
+         * send `path` = [...base, prop] with `args` = [value], so the handler
+         * took the VALUE for the property name and wrote the value onto a
+         * property named after itself.
+         */
         this._invoker(
             WReflectAction.SET,
-            [...this._config.basePath, String(prop)],
-            [value]
+            [...this._config.basePath],
+            [String(prop), value]
         );
         return true;
     }

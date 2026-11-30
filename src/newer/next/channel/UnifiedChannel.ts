@@ -22,6 +22,12 @@ import {
     ChannelSubject,
     filter
 } from "../observable/Observable";
+import {
+    applyRemoteChange,
+    bindRemoteChanges,
+    REMOTE_CHANGE_EVENT,
+    type RemoteChange,
+} from "../observable/Reactive";
 import { WReflectAction, type WReflectDescriptor, type WReq, type WResp, type TransportType } from "../types/Interface";
 import {
     hasNoPath,
@@ -152,6 +158,11 @@ export class UnifiedChannel {
     // Exposed objects
     private _exposed = new Map<string, ExposedEntry>();
 
+    // Two-way remote bindings: local target → remote channel.
+    private _remoteBindings = new WeakMap<object, { remoteChannel: string; props: string[] | null }[]>();
+    /** Strong refs for the same bindings — a WeakMap cannot be iterated. */
+    private _remoteBindingList: { target: object; remoteChannel: string; props: string[] | null }[] = [];
+
     // Proxy cache
     private _proxyCache = new WeakMap<object, any>();
 
@@ -178,8 +189,10 @@ export class UnifiedChannel {
         };
 
         // Auto-listen on self if in worker context
-        if (this._config.autoListen && this._isWorkerContext()) {
-            this.listen(self);
+        // COMPAT: `self` is absent in Node (SSR / tests) — read it safely.
+        const selfGlobal = (globalThis as any).self;
+        if (this._config.autoListen && this._isWorkerContext() && typeof selfGlobal !== "undefined") {
+            this.listen(selfGlobal);
         }
     }
 
@@ -487,6 +500,68 @@ export class UnifiedChannel {
         );
     }
 
+    /**
+     * Mirror a local object's properties to a remote context — two-way.
+     *
+     * WHY: a remote `set` already wakes the local reactivity. This closes the
+     * loop: a LOCAL change is sent to the remote context, and the remote's
+     * changes are applied here (through the reactive surface).
+     *
+     * INVARIANT: the binding is registered per target — an incoming
+     * `remote-change` event is dispatched to the target it was bound to.
+     *
+     * @param target - the local object to mirror
+     * @param remoteChannel - the context that mirrors the same object
+     * @param options - which properties to mirror
+     * @returns a disposer that stops the binding
+     */
+    bindRemote(
+        target: any,
+        remoteChannel: string,
+        options: { props?: string[] | null; interval?: number } = {},
+    ): () => void {
+        if (!target || typeof target !== "object") return () => {};
+
+        // Remember the binding so an incoming event reaches this target.
+        const bindings = this._remoteBindings.get(target) ?? [];
+        bindings.push({ remoteChannel, props: options.props ?? null });
+        this._remoteBindings.set(target, bindings);
+
+        const entry = { target, remoteChannel, props: options.props ?? null };
+        this._remoteBindingList.push(entry);
+
+        const dispose = bindRemoteChanges(
+            target,
+            {
+                send: (change: RemoteChange) => {
+                    this.emit(remoteChannel, REMOTE_CHANGE_EVENT, {
+                        prop: change.prop,
+                        oldValue: change.oldValue,
+                        newValue: change.newValue,
+                    });
+                },
+                channel: remoteChannel,
+            },
+            {
+                remoteChannel,
+                props: options.props ?? null,
+                interval: options.interval,
+            },
+        );
+
+        return () => {
+            dispose();
+            const list = this._remoteBindings.get(target);
+            if (list) {
+                const index = list.findIndex((b) => b.remoteChannel === remoteChannel);
+                if (index >= 0) list.splice(index, 1);
+                if (list.length === 0) this._remoteBindings.delete(target);
+            }
+            const listIndex = this._remoteBindingList.indexOf(entry);
+            if (listIndex >= 0) this._remoteBindingList.splice(listIndex, 1);
+        };
+    }
+
     // ========================================================================
     // OBSERVABLE API
     // ========================================================================
@@ -654,6 +729,7 @@ export class UnifiedChannel {
 
             case "event":
                 // Events are handled via subscribe
+                this._handleEvent(data);
                 break;
 
             case "signal":
@@ -662,8 +738,39 @@ export class UnifiedChannel {
         }
     }
 
-    private _handleResponse(data: any): void {
-        const id = data.reqId ?? data.id;
+    /**
+     * Handle an incoming `event` message.
+     *
+     * WHY: a remote context that mirrors a local object sends its changes as
+     * `event` messages with the `remote-change` type. The event is applied to
+     * the bound local target, which wakes the local reactivity (object.ts
+     * subscribers included).
+     */
+    private _handleEvent(data: any): void {
+        const payload = data?.payload;
+        if (!payload || payload.type !== REMOTE_CHANGE_EVENT) return;
+        const change = payload.data as RemoteChange | undefined;
+        if (!change) return;
+
+        const sender = data.sender ?? change.channel;
+        try {
+            for (const binding of this._remoteBindingList) {
+                if (binding.remoteChannel !== sender) continue;
+                if (binding.props?.length && !binding.props.includes(change.prop)) continue;
+                applyRemoteChange(binding.target, {
+                    prop: change.prop,
+                    oldValue: change.oldValue,
+                    newValue: change.newValue,
+                    channel: sender,
+                    sender: data.channel,
+                });
+            }
+        } catch {
+            /* a broken binding must not break the channel */
+        }
+    }
+
+    private _handleResponse(data: any): void {        const id = data.reqId ?? data.id;
         const resolvers = this._pending.get(id);
 
         if (resolvers) {

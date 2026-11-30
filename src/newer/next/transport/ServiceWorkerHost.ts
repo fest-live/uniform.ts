@@ -786,7 +786,8 @@ export interface ServiceWorkerHostBridgeHandle {
  */
 export function bindServiceWorkerHostBridge(
     host: ServiceWorkerHost,
-    scope: ServiceWorkerGlobalScope = self as ServiceWorkerGlobalScope
+    // COMPAT: `self` is absent in Node (SSR / tests) — read it safely.
+    scope: ServiceWorkerGlobalScope = (globalThis as any).self as ServiceWorkerGlobalScope
 ): ServiceWorkerHostBridgeHandle {
     const onMessage = (event: MessageEvent) => {
         const clientId = String((event.source as Client | null)?.id || "").trim();

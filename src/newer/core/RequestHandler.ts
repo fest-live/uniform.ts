@@ -16,10 +16,17 @@ import {
     registeredInPath,
     removeByData,
     removeByPath,
+    traverseByPath,
     writeByPath,
     normalizeRef,
     objectToRef
 } from "../next/storage/DataBase";
+import { notifyRemoteChange, REGISTRY_HOOK } from "../next/observable/Reactive";
+
+/** object.ts marks its observables with this symbol (`$extractKey$`). */
+const EXTRACT_KEY = Symbol.for("@extract");
+/** object.ts keeps the per-target registry under this symbol (`$registryKey$`). */
+const REGISTRY_KEY = REGISTRY_HOOK;
 
 // ============================================================================
 // TYPES
@@ -99,6 +106,58 @@ const defaultReflect: ReflectLike = {
     preventExtensions: (t) => Object.preventExtensions(t)
 };
 
+/**
+ * Re-emit a remote write on the owner's reactive surface.
+ *
+ * WHY: a remote `set` writes into the exposed object. When that object is an
+ * `@fest-lib/object` observable, the write goes THROUGH its proxy and the
+ * proxy fires the `set` trigger by itself — a second notification would
+ * double-fire every subscriber.
+ *
+ * A plain (non-observable) object has no trigger mechanism at all, so the
+ * remote write must be surfaced explicitly.
+ *
+ * INVARIANT:
+ * - the notification is emitted ONLY when the value actually changed,
+ * - it never throws — a failed notification must not break the remote call.
+ */
+const notifyRemoteSet = (
+    owner: any,
+    prop: string,
+    oldValue: any,
+    newValue: any,
+    options: ExecuteOptions,
+): void => {
+    if (!owner || typeof owner !== "object") return;
+    if (Object.is(oldValue, newValue)) return;
+    // An observable already fired its own `set` trigger on the write.
+    if (isReactiveTarget(owner)) return;
+    try {
+        notifyRemoteChange(owner, prop, oldValue, newValue, {
+            channel: options.channel,
+            sender: options.sender,
+        });
+    } catch {
+        /* a failed notification must not break the remote call */
+    }
+};
+
+/**
+ * Whether the target is an `@fest-lib/object` observable.
+ *
+ * WHY: object.ts marks its observables with the `$extractKey$` symbol and
+ * keeps their registry under `$registryKey$`. Both are `Symbol.for` keys, so
+ * the check works without importing object.ts.
+ */
+const isReactiveTarget = (target: any): boolean => {
+    try {
+        if (target?.[EXTRACT_KEY] != null) return true;
+        return typeof target?.[REGISTRY_KEY]?.trigger === "function";
+    } catch {
+        return false;
+    }
+};
+
 // ============================================================================
 // UNIFIED ACTION EXECUTOR
 // ============================================================================
@@ -147,23 +206,79 @@ export function executeAction(
 
         case "get":
         case WReflectAction.GET: {
-            const prop = args?.[0];
-            const got = reflect.get?.(obj, prop) ?? obj?.[prop];
-            result = typeof got === "function" && obj != null ? got.bind(obj) : got;
-            newPath = [...path, String(prop)];
+            /*
+             * INVARIANT: the canonical GET wire format is `path` = path to the
+             * PARENT and `args` = [prop] — the same convention SET uses.
+             *
+             * COMPAT: the legacy shape (`path` = FULL path including the
+             * property, `args` = []) is still accepted.
+             */
+            const legacyShape = args.length < 1;
+            const prop = legacyShape ? String(path[path.length - 1]) : args[0];
+            const parentPath = legacyShape ? path.slice(0, -1) : path;
+
+            const parent = options.target
+                ? (parentPath.length ? traverseByPath(options.target, parentPath) : options.target)
+                : readByPath(parentPath);
+
+            const got = reflect.get?.(parent, prop) ?? parent?.[prop];
+            result = typeof got === "function" && parent != null ? got.bind(parent) : got;
+            newPath = [...parentPath, String(prop)];
             break;
         }
 
         case "set":
         case WReflectAction.SET: {
-            const [prop, value] = args;
+            /*
+             * INVARIANT: the canonical SET wire format is `path` = path to the
+             * PARENT and `args` = [prop, value].
+             *
+             * COMPAT: the legacy shape (`path` = FULL path including the
+             * property, `args` = [value]) is still accepted — a single-element
+             * args means the property name is the last path segment and the
+             * parent is the path without it.
+             */
+            const legacyShape = args.length < 2;
+            const prop = legacyShape ? String(path[path.length - 1]) : String(args[0]);
+            const value = legacyShape ? args[0] : args[1];
+            const parentPath = legacyShape ? path.slice(0, -1) : path;
+
             const normalizedValue = deepOperateAndClone(value, normalizeRef);
+
+            // The object that owns the property — the reactivity target.
+            const owner = options.target
+                ? (parentPath.length ? traverseByPath(options.target, parentPath) : options.target)
+                : readByPath(parentPath);
+
+            const oldValue = owner?.[prop];
+
             if (options.target) {
-                result = reflect.set?.(obj, prop, normalizedValue) ?? (obj[prop] = normalizedValue, true);
+                result = reflect.set?.(owner, prop, normalizedValue) ?? (owner[prop] = normalizedValue, true);
+            } else if (owner && typeof owner === "object") {
+                /*
+                 * WHY: write THROUGH the owner object, not through
+                 * `writeByPath`. `writeByPath` REPLACES the slot in the
+                 * DataBase with the new value — an `@fest-lib/object`
+                 * observable stored there would be swapped for a raw object
+                 * and its proxy (the reactive surface) would be lost.
+                 * Assigning on the owner keeps the proxy in place, so the
+                 * object.ts trigger fires by itself.
+                 */
+                owner[prop] = normalizedValue;
+                result = true;
             } else {
-                result = reflect.set?.(obj, prop, normalizedValue) ??
-                    writeByPath([...path, String(prop)], normalizedValue);
+                result = writeByPath([...parentPath, prop], normalizedValue);
             }
+
+            /*
+             * WHY: a remote write must wake the local reactivity of the
+             * exposed object. The write itself goes through the plain
+             * property assignment above (which object.ts proxies observe), but
+             * a DataBase-backed object is stored RAW — its proxy lives in the
+             * caller's realm. The notification below re-emits the change on
+             * the observable surface of the owner.
+             */
+            notifyRemoteSet(owner, prop, oldValue, normalizedValue, options);
             break;
         }
 
@@ -400,7 +515,23 @@ export function createObjectHandler<T extends object>(
 
             case "set":
             case WReflectAction.SET:
-                parent[prop] = args[0];
+                /*
+                 * INVARIANT: the SET wire format is `path` = path to the PARENT
+                 * and `args` = [prop, value] — the same convention
+                 * `executeAction` reads. The handler used to read the property
+                 * name from `path.at(-1)` and the value from `args[0]`, so a
+                 * canonical `path=[parent], args=[prop, value]` wrote the
+                 * PROPERTY NAME as the value.
+                 *
+                 * The legacy shape (`path` = full path, `args` = [value]) is
+                 * still accepted — a single-element args means the property
+                 * name is the last path segment.
+                 */
+                if (args.length >= 2) {
+                    parent[args[0]] = args[1];
+                } else {
+                    parent[prop] = args[0];
+                }
                 return true;
 
             case "call":
