@@ -386,6 +386,12 @@ export * from "./messaging";
 // UTILITIES
 // ============================================================================
 
+/* WHY: side-effect — register the runtime diagnostics so an app (or an agent)
+ * can inspect channel state and remote bindings. */
+import { installUniformDiagnostics } from "./next/utils/diagnostics";
+installUniformDiagnostics();
+export * from "./next/utils/diagnostics";
+
 export * from "./next/utils/Env";
 export * from "./next/utils/Utils";
 export * from "./next/utils/Wrappers";
